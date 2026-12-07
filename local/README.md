@@ -143,7 +143,12 @@ Para começar do zero, apague o CSV. Para forçar um e-mail de teste, apague a
 ## Problemas comuns
 
 **"Executable doesn't exist" / Playwright pede `playwright install`**
-O Chromium não foi baixado. Rode `./.venv/bin/playwright install chromium`.
+O Chromium não foi baixado. Rode `./.venv/bin/playwright install chromium`, ou
+aponte um navegador que você já tem com `CHROME_PATH=/usr/bin/chromium` na
+configuração (serve também para Chromium de snap/flatpak).
+
+**Não uso Gmail**
+Ajuste `SMTP_HOST`, `SMTP_PORT` e `SMTP_TLS` na configuração.
 
 **Passa com janela, falha sem janela**
 Ponha `HEADLESS=0` na configuração. Uma janela vai abrir a cada execução.
