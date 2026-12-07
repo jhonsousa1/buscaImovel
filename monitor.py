@@ -1,4 +1,4 @@
-import base64, csv, io, smtplib, re, os, sys, hashlib
+import base64, csv, io, smtplib, re, os, sys, time, hashlib
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from email.mime.multipart import MIMEMultipart
@@ -25,6 +25,10 @@ BASE_URL = 'https://www.dfimoveis.com.br'
 # Seletor do card de anuncio. Fica em env para dar para corrigir sem alterar
 # codigo quando o site mexer no layout, o que ja aconteceu duas vezes.
 SELETOR_CARD = os.environ.get('SELETOR_CARD') or '.imovel-card'
+# Headless e facilmente detectavel. O workflow roda headed sob xvfb (HEADLESS=0).
+HEADLESS = (os.environ.get('HEADLESS') or '1') not in ('0', 'false', 'no')
+TENTATIVAS = int(os.environ.get('TENTATIVAS') or '3')
+ESPERA_DESAFIO_S = int(os.environ.get('ESPERA_DESAFIO_S') or '40')
 
 
 def _urlize(href):
@@ -158,17 +162,114 @@ def diagnosticar(html):
         print('[DIAG] nenhuma classe candidata no HTML.')
 
 
+def _titulo_seguro(page):
+    try:
+        return page.title() or ''
+    except Exception:
+        return ''
+
+
+#: Titulos de interstitial anti-bot, em PT e EN. Lista separada da que
+#: classifica falha: aqui pode ser frouxa (o pior caso e esperar um pouco),
+#: enquanto MARCADORES_BLOQUEIO decide se o run falha e precisa ser estrito.
+#: 'um momento' entrou depois de o Cloudflare passar a servir o desafio
+#: localizado ('Um momento…') quando mandamos Accept-Language pt-BR.
+MARCADORES_DESAFIO = ('just a moment', 'um momento', 'checking your browser',
+                      'verificando seu navegador', 'attention required',
+                      'enable javascript and cookies', 'needs to review the security')
+
+
+def _em_desafio(page):
+    """A pagina atual e um interstitial anti-bot?
+
+    Checa o titulo (em qualquer idioma) e, como reforco, o corpo contra os
+    marcadores de bloqueio.
+    """
+    titulo = _titulo_seguro(page).lower()
+    if any(m in titulo for m in MARCADORES_DESAFIO):
+        return True
+    try:
+        corpo = (page.content() or '').lower()
+    except Exception:
+        return False
+    return any(m in corpo for m in MARCADORES_BLOQUEIO)
+
+
+def _aguardar_desafio(page, limite_s):
+    """Espera o desafio JS se resolver em vez de desistir na hora.
+
+    O desafio gerenciado do Cloudflare normalmente roda alguns segundos e
+    redireciona sozinho para a pagina real. A versao anterior falhava antes
+    disso: esperava o seletor do card, que nunca aparece no interstitial.
+    """
+    fim = time.monotonic() + limite_s
+    while time.monotonic() < fim:
+        page.wait_for_timeout(2000)
+        if not _em_desafio(page):
+            print(f'[INFO] Desafio resolvido apos ~{int(limite_s - (fim - time.monotonic()))}s.')
+            return True
+    print(f'[AVISO] Desafio anti-bot persistiu por {limite_s}s.')
+    return False
+
+
+def _abrir_navegador(p):
+    """Abre um contexto o mais parecido possivel com um Chrome real de Brasilia.
+
+    De proposito NAO sobrescrevemos o user-agent: a versao anunciada nele tem
+    que combinar com os client hints (Sec-CH-UA) que o proprio navegador manda.
+    O codigo antigo anunciava Chrome/120 rodando sobre um Chromium muito mais
+    novo -- incoerencia que e sinal classico de automacao. Locale e timezone
+    brasileiros pelo mesmo motivo: um site de Brasilia acessado em en-US chama
+    atencao.
+    """
+    navegador = p.chromium.launch(
+        headless=HEADLESS,
+        args=['--no-sandbox', '--disable-dev-shm-usage',
+              '--disable-blink-features=AutomationControlled'],
+    )
+    contexto = navegador.new_context(
+        locale='pt-BR',
+        timezone_id='America/Sao_Paulo',
+        viewport={'width': 1366, 'height': 768},
+        extra_http_headers={'Accept-Language': 'pt-BR,pt;q=0.9,en-US;q=0.8'},
+    )
+    # navigator.webdriver=true e o sinal mais barato de detectar.
+    contexto.add_init_script(
+        "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+    )
+    return navegador, contexto
+
+
+def _espiar_apis(page, coletadas):
+    """Registra respostas JSON que a pagina busca.
+
+    Se passarmos do desafio, isso revela o endpoint que o proprio front-end
+    consome -- canal bem mais estavel do que raspar HTML renderizado.
+    """
+    def ao_responder(resp):
+        try:
+            tipo = (resp.headers or {}).get('content-type', '').lower()
+            if 'json' in tipo:
+                coletadas.append((resp.status, resp.url[:170]))
+        except Exception:
+            pass
+    page.on('response', ao_responder)
+
+
 def scrape():
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True, args=['--no-sandbox', '--disable-dev-shm-usage'])
-        page = browser.new_page(
-            user_agent='Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
-        )
+        navegador, contexto = _abrir_navegador(p)
+        page = contexto.new_page()
+        apis = []
+        _espiar_apis(page, apis)
+
         html, cards = '', []
-        # Duas tentativas: evita alarme falso por lentidao ou erro transitorio do site.
-        for tentativa in (1, 2):
+        for tentativa in range(1, TENTATIVAS + 1):
             try:
-                page.goto(URL_ALVO, timeout=30000, wait_until='domcontentloaded')
+                page.goto(URL_ALVO, timeout=45000, wait_until='domcontentloaded')
+                if _em_desafio(page):
+                    print(f'[AVISO] tentativa {tentativa}: desafio anti-bot na entrada; aguardando.')
+                    _aguardar_desafio(page, ESPERA_DESAFIO_S)
                 page.wait_for_selector(SELETOR_CARD, timeout=20000)
             except Exception as e:
                 primeira = (str(e).splitlines() or ['(sem mensagem)'])[0]
@@ -181,15 +282,21 @@ def scrape():
             estado_parcial = classificar_pagina(html, cards)
             if estado_parcial == 'vazio':
                 break
-            if tentativa == 1:
-                print(f'[AVISO] 1a tentativa sem anuncios (estado={estado_parcial}); recarregando em 5s.')
-                page.wait_for_timeout(5000)
+            if tentativa < TENTATIVAS:
+                espera = 5 * tentativa
+                print(f'[AVISO] tentativa {tentativa} sem anuncios (estado={estado_parcial}); '
+                      f'nova tentativa em {espera}s.')
+                page.wait_for_timeout(espera * 1000)
+
         estado = classificar_pagina(html, cards)
         if estado != 'com_anuncios':
             print(f'[INFO] Estado da coleta: {estado}')
         if estado in ('bloqueio', 'indeterminado'):
             diagnosticar(html)
-        browser.close()
+        if apis:
+            vistos = sorted(set(apis))[:12]
+            print(f'[DIAG] respostas JSON observadas ({len(apis)}): {vistos}')
+        navegador.close()
 
     soup = BeautifulSoup(html, 'html.parser')
     cards = soup.select(SELETOR_CARD)

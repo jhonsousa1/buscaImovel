@@ -12,6 +12,7 @@ on:
 jobs:
   monitorar:
     runs-on: ubuntu-latest
+    timeout-minutes: 12   # sem isto, um travamento consome runner por 6h
     permissions:
       contents: write
       actions: read       # ler a conclusao do run anterior (alerta 1x por incidente)
@@ -26,6 +27,9 @@ jobs:
       - name: Instalar Chromium
         run: playwright install chromium --with-deps
 
+      - name: Instalar xvfb
+        run: sudo apt-get install -y --no-install-recommends xvfb
+
       - name: Executar monitor
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -35,4 +39,6 @@ jobs:
           DEBUG_CARDS: ${{ github.ref_name != 'main' && '1' || '' }}
           # Corrigivel sem mexer no codigo quando o site trocar o layout.
           SELETOR_CARD: ${{ vars.SELETOR_CARD }}
-        run: python monitor.py
+          HEADLESS: '0'   # headed sob xvfb: headless e trivial de detectar
+        # xvfb-run da um display virtual, permitindo navegador headed no runner.
+        run: xvfb-run -a --server-args="-screen 0 1366x768x24" python monitor.py
