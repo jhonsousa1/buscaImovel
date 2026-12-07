@@ -169,12 +169,30 @@ def _titulo_seguro(page):
         return ''
 
 
-def _em_desafio(page, html=''):
-    """A pagina atual e um interstitial anti-bot?"""
-    alvo = (_titulo_seguro(page) + ' ' + html[:4000]).lower()
-    return any(m in alvo for m in ('just a moment', 'checking your browser',
-                                   'verificando seu navegador', 'attention required',
-                                   'enable javascript and cookies'))
+#: Titulos de interstitial anti-bot, em PT e EN. Lista separada da que
+#: classifica falha: aqui pode ser frouxa (o pior caso e esperar um pouco),
+#: enquanto MARCADORES_BLOQUEIO decide se o run falha e precisa ser estrito.
+#: 'um momento' entrou depois de o Cloudflare passar a servir o desafio
+#: localizado ('Um momento…') quando mandamos Accept-Language pt-BR.
+MARCADORES_DESAFIO = ('just a moment', 'um momento', 'checking your browser',
+                      'verificando seu navegador', 'attention required',
+                      'enable javascript and cookies', 'needs to review the security')
+
+
+def _em_desafio(page):
+    """A pagina atual e um interstitial anti-bot?
+
+    Checa o titulo (em qualquer idioma) e, como reforco, o corpo contra os
+    marcadores de bloqueio.
+    """
+    titulo = _titulo_seguro(page).lower()
+    if any(m in titulo for m in MARCADORES_DESAFIO):
+        return True
+    try:
+        corpo = (page.content() or '').lower()
+    except Exception:
+        return False
+    return any(m in corpo for m in MARCADORES_BLOQUEIO)
 
 
 def _aguardar_desafio(page, limite_s):
