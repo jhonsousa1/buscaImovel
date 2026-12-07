@@ -48,6 +48,11 @@ GMAIL_USER = os.environ.get('GMAIL_USER', '')
 GMAIL_APP_PASSWORD = os.environ.get('GMAIL_APP_PASSWORD', '')
 NOTIFY_EMAIL = os.environ.get('NOTIFY_EMAIL', '') or GMAIL_USER
 CC_EMAIL = os.environ.get('CC_EMAIL', '')
+# Servidor de envio. Configuravel para quem nao usa Gmail e para testar o
+# caminho de email contra um servidor local, sem mandar nada de verdade.
+SMTP_HOST = os.environ.get('SMTP_HOST') or 'smtp.gmail.com'
+SMTP_PORT = int(os.environ.get('SMTP_PORT') or '587')
+SMTP_TLS = (os.environ.get('SMTP_TLS') or '1') not in ('0', 'false', 'no')
 
 DATA_DIR = Path(os.environ.get('DATA_DIR')
                 or Path.home() / '.local/share/imoveis-monitor')
@@ -55,6 +60,9 @@ CSV_PATH = DATA_DIR / 'imoveis_historico.csv'
 PERFIL_DIR = DATA_DIR / 'perfil-navegador'
 
 HEADLESS = (os.environ.get('HEADLESS') or '1') not in ('0', 'false', 'no')
+# Caminho explicito do navegador. Serve para quem tem Chrome/Chromium em local
+# nao padrao (snap, flatpak) ou quer evitar o download de ~150 MB do Playwright.
+CHROME_PATH = os.environ.get('CHROME_PATH', '')
 TENTATIVAS = int(os.environ.get('TENTATIVAS') or '3')
 ESPERA_DESAFIO_S = int(os.environ.get('ESPERA_DESAFIO_S') or '40')
 
@@ -147,6 +155,14 @@ def _abrir_contexto(p, headless):
         viewport={'width': 1366, 'height': 768},
         args=['--disable-blink-features=AutomationControlled'],
     )
+    if CHROME_PATH:
+        contexto = p.chromium.launch_persistent_context(
+            executable_path=CHROME_PATH, **comum)
+        print(f'[INFO] Usando o navegador indicado em CHROME_PATH.')
+        contexto.add_init_script(
+            "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+        )
+        return contexto
     try:
         contexto = p.chromium.launch_persistent_context(channel='chrome', **comum)
         print('[INFO] Usando o Google Chrome instalado na maquina.')
@@ -356,7 +372,7 @@ def gravar_historico(historico, novos):
 # --------------------------------------------------------------------- email
 
 def _enviar(assunto, html_corpo, com_copia=True):
-    if not (GMAIL_USER and GMAIL_APP_PASSWORD and NOTIFY_EMAIL):
+    if not (GMAIL_USER and NOTIFY_EMAIL) or (SMTP_TLS and not GMAIL_APP_PASSWORD):
         print('[ERRO] GMAIL_USER / GMAIL_APP_PASSWORD / NOTIFY_EMAIL nao definidos; '
               'email nao enviado. Veja o .env.exemplo.')
         return False
@@ -367,10 +383,11 @@ def _enviar(assunto, html_corpo, com_copia=True):
     if com_copia and CC_EMAIL:
         msg['Cc'] = CC_EMAIL
     msg.attach(MIMEText(html_corpo, 'html', 'utf-8'))
-    with smtplib.SMTP('smtp.gmail.com', 587, timeout=30) as s:
+    with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=30) as s:
         s.ehlo()
-        s.starttls()
-        s.login(GMAIL_USER, GMAIL_APP_PASSWORD)
+        if SMTP_TLS:
+            s.starttls()
+            s.login(GMAIL_USER, GMAIL_APP_PASSWORD)
         s.send_message(msg)
     print(f'[OK] Email enviado para {mascarar(NOTIFY_EMAIL)}'
           + (f' (copia {mascarar(CC_EMAIL)})' if com_copia and CC_EMAIL else ''))
